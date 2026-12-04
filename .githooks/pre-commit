@@ -1,0 +1,10 @@
+#!/bin/sh
+set -e
+echo '▶ check-docs'
+node tools/check-docs.mjs
+echo '▶ verify-scripts'
+node tools/verify-scripts.mjs
+echo '▶ syntax'
+node tools/check-scripts.mjs
+echo '▶ tests'
+node tools/run-tests.mjs

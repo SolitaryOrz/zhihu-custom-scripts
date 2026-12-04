@@ -1,0 +1,388 @@
+const vm = require('vm');
+const fs = require('fs');
+const path = require('path');
+const src = fs.readFileSync(path.join(__dirname, '..', 'zhihu-question-reader.user.js'), 'utf8');
+
+function matchOne(node, sel) {
+  if (/^[a-z][a-z0-9-]*$/i.test(sel)) return String(node.tagName || '').toLowerCase() === sel.toLowerCase();
+  if (sel.startsWith('[') && sel.endsWith(']')) {
+    const m = sel.slice(1, -1).match(/^([\w-]+)$/);
+    return !!m && node.getAttribute(m[1]) != null;
+  }
+  if (sel.startsWith('.')) return String(node.className || '').split(/\s+/).includes(sel.slice(1));
+  return false;
+}
+function makeNodeList(arr) {
+  const list = {
+    length: arr.length,
+    item: (i) => arr[i] || null,
+    forEach: (fn, thisArg) => arr.forEach(fn, thisArg),
+    [Symbol.iterator]: () => arr[Symbol.iterator](),
+  };
+  arr.forEach((n, i) => { list[i] = n; });
+  return list;
+}
+
+function makeNode(tag) {
+  const n = {
+    tagName: tag.toUpperCase(), className: '', id: '', attributes: Object.create(null),
+    children: [], parentNode: null, _text: '', _html: '', style: { cssText: '' },
+    offsetTop: 0, scrollTop: 0, clientHeight: 800, scrollHeight: 1e9, disabled: false, value: '',
+    get textContent() { return this._text; }, set textContent(v) { this._text = String(v); },
+    get innerHTML() { return this._html; },
+    set innerHTML(v) { this._html = String(v); this.children.length = 0; },
+    appendChild(c) { c.parentNode = this; this.children.push(c); return c; },
+    remove() { if (this.parentNode) { const i = this.parentNode.children.indexOf(this); if (i >= 0) this.parentNode.children.splice(i, 1); } },
+    setAttribute(k, v) { this.attributes[k] = String(v); if (k === 'id') this.id = String(v); if (k === 'data-zqr-index') this.offsetTop = parseInt(v, 10) * 100; },
+    getAttribute(k) { return k in this.attributes ? this.attributes[k] : null; },
+    removeAttribute(k) { delete this.attributes[k]; },
+    addEventListener(t, fn) { (this._ev || (this._ev = {}))[t] = fn; },
+    click() { if (this._ev && this._ev.click) this._ev.click({ target: this }); },
+    scrollTo(_x, y) { this.scrollTop = y; },
+    getBoundingClientRect() {
+      const p = this.parentNode;
+      const sc = (p && typeof p.scrollTop === 'number') ? p.scrollTop : 0;
+      return { top: this.offsetTop - sc, bottom: this.offsetTop + 40 - sc, height: 40, width: 700 };
+    },
+    querySelectorAll(sel) { const out = []; const walk = (node) => { for (const c of node.children) { if (matchOne(c, sel)) out.push(c); walk(c); } }; walk(this); return makeNodeList(out); },
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+    get isConnected() { let p = this; while (p.parentNode) p = p.parentNode; return !!(p && p.tagName === 'HTML'); },
+  };
+  return n;
+}
+
+const TOTAL = 5128;
+const PAGE_SIZE = 100;
+
+function makeEnv(opts) {
+  const env = { contentMode: (opts && opts.contentMode) || 'official', commentMode: (opts && opts.commentMode) || 'normal', calls: [] };
+  const html = makeNode('html'), head = makeNode('head'), body = makeNode('body');
+  html.appendChild(head); html.appendChild(body);
+  global.__root = html;
+  global.__env = env;
+  env.bodyScrollTop = 0;
+  Object.defineProperty(body, 'scrollTop', {
+    get: () => env.bodyScrollTop,
+    set: (v) => { env.bodyScrollTop = v; },
+  });
+  body.getBoundingClientRect = () => ({ top: 0, bottom: 800, height: 800, width: 760 });
+
+  function page(start, withContent) {
+    const n = Math.min(PAGE_SIZE, TOTAL - start);
+    return {
+      data: Array.from({ length: n }, (_, k) => ({
+        type: 'question_feed_card',
+        target_type: 'answer',
+        target: {
+          id: 900000 + start + k,
+          type: 'answer',
+          content: withContent ? '<p>正文 ' + (start + k) + '</p>' : undefined,
+          excerpt: '摘要 ' + (start + k),
+          author: { name: '作者' + (start + k) },
+          voteup_count: 1,
+          comment_count: 2,
+        },
+      })),
+      paging: {
+        page: Math.floor(start / PAGE_SIZE) + 1,
+        is_end: start + n >= TOTAL,
+        // 關鍵：include 被清空
+        next: start + n < TOTAL
+          ? 'https://www.zhihu.com/api/v4/questions/263824222/feeds?cursor=c' + (start + n) +
+            '&include=&limit=100&offset=1&order=default&platform=desktop&session_id=1796267643716388827'
+          : null,
+      },
+    };
+  }
+
+  const fetchMock = async (url) => {
+    env.calls.push(url);
+    if (url.indexOf('/child_comment') >= 0) {
+      return { ok: true, status: 200, json: async () => ({
+        data: [
+          { id: 111, content: '子回复A', author: { name: '乙' }, like_count: 1 },
+          { id: 112, content: '子回复B', author: { name: '戊' }, like_count: 0 },
+        ],
+        paging: env.commentMode === 'endButNext'
+          ? { is_end: true, next: 'https://www.zhihu.com/api/v4/comment_v5/comment/1/child_comment?order_by=ts&limit=20&offset=5_999_0' }
+          : { is_end: true },
+      }) };
+    }
+    if (url.indexOf('/comment_v5/') >= 0) {
+      const u = new URL(url, 'https://www.zhihu.com');
+      const off = u.searchParams.get('offset') || '';
+      if (off === '5_11382015520_0') {
+        return { ok: true, status: 200, json: async () => ({
+          data: [{ id: 3, content: '第二页评论', author: { name: '丁' }, like_count: 0 }],
+          paging: { totals: 42, is_end: true },
+        }) };
+      }
+      return { ok: true, status: 200, json: async () => ({
+        data: [
+          { id: 1, content: '评论一', author: { name: '甲' }, like_count: 5,
+            child_comments: [{ id: 11, content: '回复一条', author: { name: '乙' }, like_count: 1 }],
+            child_comment_count: 3 },
+          { id: 2, content: '评论二', author: { name: '丙' }, like_count: 2 },
+        ],
+        paging: env.commentMode === 'endButNext'
+          ? { totals: 42, is_end: true, next: 'https://www.zhihu.com/api/v4/comment_v5/answers/900000/root_comment?order_by=score&limit=20&offset=5_11382015520_0' }
+          : env.commentMode === 'totalsReached'
+            ? { totals: 2, is_end: false, next: 'https://www.zhihu.com/api/v4/comment_v5/answers/900000/root_comment?order_by=score&limit=20&offset=5_11382015520_0' }
+            : { totals: 42, is_end: false, next: 'https://www.zhihu.com/api/v4/comment_v5/answers/900000/root_comment?order_by=score&limit=20&offset=5_11382015520_0' },
+      }) };
+    }
+    if (url.indexOf('/answers/') >= 0) {
+      return { ok: true, status: 200, json: async () => ({ content: '<p>展开后的全文</p>' }) };
+    }
+    const u = new URL(url, 'https://www.zhihu.com');
+    const cursor = u.searchParams.get('cursor') || '';
+    const start = cursor ? parseInt(cursor.slice(1), 10) : 0;
+    const include = u.searchParams.get('include') || '';
+    let withContent = false;
+    if (env.contentMode === 'official') withContent = include.indexOf('is_normal') >= 0;
+    if (env.contentMode === 'none') withContent = false;
+    return { ok: true, status: 200, json: async () => page(start, withContent) };
+  };
+
+  const document = {
+    readyState: 'complete', head, body, documentElement: html, activeElement: null,
+    createElement: (t) => makeNode(t),
+    createTextNode: (t) => { const n = makeNode('#text'); n._text = String(t); return n; },
+    getElementById(id) { const walk = (n) => { if (n.id === id) return n; for (const c of n.children) { const r = walk(c); if (r) return r; } return null; }; return walk(html); },
+    querySelectorAll(sel) { const out = []; const walk = (n) => { for (const c of n.children) { if (matchOne(c, sel)) out.push(c); walk(c); } }; walk(html); return makeNodeList(out); },
+    addEventListener() {},
+  };
+  const localStorage = { store: {}, getItem(k) { return k in this.store ? this.store[k] : null; }, setItem(k, v) { this.store[k] = String(v); }, removeItem(k) { delete this.store[k]; } };
+  if (opts && opts.preset) Object.assign(localStorage.store, opts.preset);
+  const loc = { pathname: '/question/263824222', search: '', hash: '' };
+
+  const ctx = {
+    window: { addEventListener() {}, open() {}, innerHeight: 900 },
+    document, localStorage, location: loc, fetch: fetchMock,
+    URLSearchParams, URL, WeakMap, Set, Math, JSON, Date, Number, String, parseInt, isFinite,
+    setTimeout, clearTimeout,
+    console: { info: (...a) => console.log('INFO', ...a), log() {}, debug() {}, warn() {}, error: console.error, table() {} },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(src, ctx);
+  return { api: vm.runInContext('window.zhihuQuestionReader', ctx), calls: env.calls, document, localStorage, env };
+}
+
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+let pass = 0, fail = 0;
+const ok = (n, c, extra) => { c ? pass++ : fail++; console.log((c ? 'PASS' : 'FAIL') + '  ' + n + (c ? '' : '  ← ' + JSON.stringify(extra))); };
+
+(async () => {
+  // 1) 首次请求用 target.content 变体；无正文自动降级到官方 include
+  let E = makeEnv({ contentMode: 'official' });
+  await E.api.jumpTo(1);
+  const firstUrl = new URL(E.calls[0], 'https://www.zhihu.com');
+  ok('首次请求 include 用 target.content 变体', firstUrl.searchParams.get('include').indexOf('target.content') >= 0);
+  ok('首个请求不带 cursor', !firstUrl.searchParams.get('cursor'));
+  ok('降级后 variant = 1（官方 include）', E.api.state.variant === 1, E.api.state);
+  ok('共请求 2 次（变体0 + 变体1）', E.calls.length === 2, E.calls.length);
+  ok('渲染 100 条', E.api.state.loaded === 100, E.api.state.loaded);
+
+  // 2) 第二条请求的 include 不能为空（服务端 next 里是空的）
+  await E.api.loadNext();
+  const secondUrl = new URL(E.calls[E.calls.length - 1], 'https://www.zhihu.com');
+  ok('第二批 include 仍保留', (secondUrl.searchParams.get('include') || '').indexOf('is_normal') >= 0, secondUrl.searchParams.get('include'));
+  ok('第二批带上 cursor=c100', secondUrl.searchParams.get('cursor') === 'c100', secondUrl.searchParams.get('cursor'));
+
+  // 3) 广告卡/非 answer 过滤
+  ok('只统计 answer 卡', E.api.state.loaded === 200, E.api.state.loaded);
+
+  // 4) 正文缺失时渲染摘要 + 展开按钮
+  const E2 = makeEnv({ contentMode: 'none' });
+  await E2.api.jumpTo(1);
+  const body2 = E2.document.getElementById('zqr-body');
+  const card2 = body2.querySelectorAll('[data-zqr-index]')[0];
+  const actions2 = card2.children.filter((c) => c.className === 'zqr-actions')[0];
+  ok('excerpt 模式下有「展开全文」按钮',
+    !!actions2 && actions2.children.some((c) => c.textContent === '展开全文'),
+    actions2 && actions2.children.map((c) => c.textContent));
+  const content2 = card2.children.filter((c) => /RichText/.test(c.className || ''))[0];
+  ok('渲染的是摘要而不是「没有正文」',
+    !!content2 && content2.children[0] && String(content2.children[0].textContent).indexOf('摘要') >= 0,
+    content2 && content2.children[0] && content2.children[0].textContent);
+
+  // 4.5) 评论：走 comment_v5/root_comment
+  const body1 = E.document.getElementById('zqr-body');
+  const card1 = body1.querySelectorAll('[data-zqr-index]')[0];
+  const acts1 = card1.children.filter((c) => c.className === 'zqr-actions')[0];
+  const cbtn = acts1.children.find((c) => /^评论/.test(c.textContent));
+  ok('卡片上有评论按钮', !!cbtn, acts1.children.map((c) => c.textContent));
+  cbtn.click();
+  await wait(50);
+  const box1 = card1.querySelector('[data-zqr-cbox]');
+  ok('评论请求打到 comment_v5/root_comment',
+    E.calls.some((u) => u.indexOf('/api/v4/comment_v5/answers/900000/root_comment') === 0 || u.indexOf('/api/v4/comment_v5/answers/900000/root_comment') > 0),
+    E.calls.filter((u) => u.indexOf('comment') >= 0).slice(-2));
+  const cUrl = E.calls.filter((u) => u.indexOf('comment_v5') >= 0).slice(-1)[0];
+  ok('带了 order_by=score', /order_by=score/.test(cUrl), cUrl);
+  ok('首屏 offset 为空', /offset=$/.test(cUrl), cUrl);
+  ok('渲染了两条评论', box1 && box1.querySelectorAll('.zqr-comment').length >= 3, box1 && box1.querySelectorAll('.zqr-comment').length);
+  ok('渲染了子回复', box1 && box1.querySelectorAll('.zqr-reply').length >= 1, box1 && box1.querySelectorAll('.zqr-reply').length);
+  const foot1 = box1 && box1.querySelector('[data-zqr-foot]');
+  ok('显示评论总数 42', foot1 && /42/.test(foot1.textContent), foot1 && foot1.textContent);
+  const moreC = box1 && Array.from(box1.querySelectorAll('button')).find((b) => b.textContent === '加载更多评论');
+  ok('有「加载更多评论」', !!moreC);
+  if (moreC) {
+    moreC.click();
+    await wait(50);
+    const cUrl2 = E.calls.filter((u) => u.indexOf('comment_v5') >= 0).slice(-1)[0];
+    ok('翻页用的是 paging.next 里的不透明游标',
+      /offset=5_11382015520_0/.test(cUrl2), cUrl2);
+  }
+
+  // 4.6) 子回复：查看全部 N 条回复 -> child_comment
+  const replyBtn = Array.from(box1.querySelectorAll('button')).find((b) => /^查看全部/.test(b.textContent));
+  ok('有「查看全部 3 条回复」按钮', !!replyBtn, Array.from(box1.querySelectorAll('button')).map((b) => b.textContent));
+  if (replyBtn) {
+    replyBtn.click();
+    await wait(50);
+    const childUrl = E.calls.filter((u) => u.indexOf('child_comment') >= 0).slice(-1)[0];
+    ok('子回复走 /comment_v5/comment/<id>/child_comment',
+      !!childUrl && /\/comment_v5\/comment\/1\/child_comment/.test(childUrl), childUrl);
+    ok('子回复带 order_by=ts', /order_by=ts/.test(childUrl), childUrl);
+    ok('首屏 offset 为空', /offset=$/.test(childUrl), childUrl);
+    const holder = card1.querySelector('.zqr-children');
+    ok('回覆容器被整段替换为 2 条', holder && holder.children.length === 2, holder && holder.children.length);
+    ok('到底后按钮消失',
+      !Array.from(box1.querySelectorAll('button')).some((b) => /^查看全部|加载更多回复/.test(b.textContent)),
+      Array.from(box1.querySelectorAll('button')).map((b) => b.textContent));
+  }
+
+  // 5) 展开全文：按需拉单条回答
+  const moreBtn = actions2.children.find((c) => c.textContent === '展开全文');
+  moreBtn.click();
+  await wait(50);
+  ok('展开后请求 /answers/<id>', E2.calls.some((u) => /\/api\/v4\/answers\/900000\?include=/.test(u)), E2.calls.slice(-2));
+  ok('展开后正文被替换', String(content2.innerHTML).indexOf('展开后的全文') >= 0, content2.innerHTML);
+
+  // 6) 跳转到第 281 条：cursor 链要发 3 次
+  const before = E.calls.length;
+  await E.api.jumpTo(281);
+  ok('跳转不删前面的卡片（base=0，全留着）', E.api.state.base === 0, E.api.state);
+  ok('前面已经载入的卡片都还在', E.api.state.loaded >= 300, E.api.state.loaded);
+  const bodyJ = E.document.getElementById('zqr-body');
+  ok('目标卡片仍在 DOM 里',
+    Array.from(bodyJ.querySelectorAll('[data-zqr-index]')).some((c) => c.getAttribute('data-zqr-index') === '280'));
+  ok('savedIndex 指向 280', E.api.state.savedIndex === 280, E.api.state.savedIndex);
+  ok('面板真的滚到了第 281 条',
+    E.document.getElementById('zqr-body').scrollTop === 280 * 100,
+    E.document.getElementById('zqr-body').scrollTop);
+
+  // 7) 工具條三個 limit
+  const bar = E.document.getElementById('zqr-bar');
+  const inputs = Array.from(bar.querySelectorAll('input'));
+  ok('工具条有 3 个 limit 输入（答案/评论/回复）', inputs.length === 3, inputs.length);
+  ok('默认值 100 / 20 / 20',
+    inputs[0].value === '100' && inputs[1].value === '20' && inputs[2].value === '20',
+    inputs.map((i) => i.value));
+  inputs[0].value = '50';
+  inputs[0]._ev.change();
+  await E.api.loadNext();
+  const lastUrl = new URL(E.calls[E.calls.length - 1], 'https://www.zhihu.com');
+  ok('改「答案」为 50 后下一批请求 limit=50', lastUrl.searchParams.get('limit') === '50', lastUrl.searchParams.get('limit'));
+  const stored = JSON.parse(E.localStorage.store['zhihu-question-reader:limits'] || '{}');
+  ok('limit 已持久化', stored.answer === 50, stored);
+
+  // 8) is_end=true 但還帶 next：不能再顯示「加载更多评论」
+  const E3 = makeEnv({ contentMode: 'official', commentMode: 'endButNext' });
+  await E3.api.jumpTo(1);
+  const body3 = E3.document.getElementById('zqr-body');
+  const card3 = body3.querySelectorAll('[data-zqr-index]')[0];
+  const acts3 = card3.children.filter((c) => c.className === 'zqr-actions')[0];
+  acts3.children.find((c) => /^评论/.test(c.textContent)).click();
+  await wait(80);
+  const box3 = card3.querySelector('[data-zqr-cbox]');
+  const more3 = box3 && Array.from(box3.querySelectorAll('button')).some((b) => b.textContent === '加载更多评论');
+  ok('is_end=true 时不再显示「加载更多评论」', !more3, box3 && Array.from(box3.querySelectorAll('button')).map((b) => b.textContent));
+
+  // 9) 已載條數 >= totals：也不再顯示
+  const E4 = makeEnv({ contentMode: 'official', commentMode: 'totalsReached' });
+  await E4.api.jumpTo(1);
+  const card4 = E4.document.getElementById('zqr-body').querySelectorAll('[data-zqr-index]')[0];
+  const acts4 = card4.children.filter((c) => c.className === 'zqr-actions')[0];
+  acts4.children.find((c) => /^评论/.test(c.textContent)).click();
+  await wait(80);
+  const box4 = card4.querySelector('[data-zqr-cbox]');
+  ok('已载满 totals 后不再显示「加载更多评论」',
+    !Array.from(box4.querySelectorAll('button')).some((b) => b.textContent === '加载更多评论'),
+    Array.from(box4.querySelectorAll('button')).map((b) => b.textContent));
+
+  // 10) 子回覆 is_end=true 但帶 next：按鈕要消失
+  const E5 = makeEnv({ contentMode: 'official', commentMode: 'endButNext' });
+  await E5.api.jumpTo(1);
+  const card5 = E5.document.getElementById('zqr-body').querySelectorAll('[data-zqr-index]')[0];
+  const acts5 = card5.children.filter((c) => c.className === 'zqr-actions')[0];
+  acts5.children.find((c) => /^评论/.test(c.textContent)).click();
+  await wait(80);
+  const body5 = card5.querySelector('[data-zqr-cbox]');
+  const reply5 = Array.from(body5.querySelectorAll('button')).find((b) => /^查看全部/.test(b.textContent));
+  ok('有「查看全部」按钮', !!reply5);
+  if (reply5) {
+    reply5.click();
+    await wait(80);
+    const stillThere = Array.from(body5.querySelectorAll('button')).some((b) => /^查看全部|加载更多回复/.test(b.textContent));
+    ok('子回覆 is_end=true 后按钮消失', !stillThere, Array.from(body5.querySelectorAll('button')).map((b) => b.textContent));
+  }
+
+  // 11) 位置按回答 id 校正（存檔 index 偏了也能落回同一條）
+  const E6 = makeEnv({
+    contentMode: 'official',
+    preset: {
+      'zhihu-question-reader:263824222': JSON.stringify({ index: 100, id: '900003', order: 'default', ts: Date.now() }),
+    },
+  });
+  await E6.api.openPanel();
+  ok('按 id 校正：savedIndex=3 而不是 100', E6.api.state.savedIndex === 3, E6.api.state);
+
+  // 12) 越界跳转：夹到最后一条，不清空面板
+  const E7 = makeEnv({ contentMode: 'official' });
+  const okClamp = await E7.api.jumpTo(99999);
+  ok('越界跳转返回 true 且不崩', okClamp === true);
+  ok('越界跳转后全部保留（base=0）', E7.api.state.base === 0, E7.api.state);
+  ok('没有裁剪已载内容', E7.api.state.loaded === 5128, E7.api.state.loaded);
+  ok('savedIndex 指向最后一条', E7.api.state.savedIndex === 5127, E7.api.state.savedIndex);
+
+  // 13) 背景滾動鎖
+  const E8 = makeEnv({ contentMode: 'official' });
+  await E8.api.jumpTo(1);
+  ok('打开面板后 body 锁定 overflow:hidden', E8.document.body.style.overflow === 'hidden', E8.document.body.style.overflow);
+  ok('html 也被锁定', E8.document.documentElement.style.overflow === 'hidden', E8.document.documentElement.style.overflow);
+  E8.api.closePanel();
+  ok('关闭后 body 恢复', E8.document.body.style.overflow === '', E8.document.body.style.overflow);
+  ok('关闭后 html 恢复', E8.document.documentElement.style.overflow === '', E8.document.documentElement.style.overflow);
+
+  // 14) 跳到已載入範圍：一次請求都不發
+  const beforeJump = E.calls.length;
+  await E.api.jumpTo(100);
+  ok('跳到已載範圍不發請求', E.calls.length === beforeJump, E.calls.length - beforeJump);
+  ok('savedIndex=99', E.api.state.savedIndex === 99, E.api.state.savedIndex);
+
+  // 15) 跳轉遮罩 + 可取消
+  const E9 = makeEnv({ contentMode: 'official' });
+  const jumpPromise = E9.api.jumpTo(5000);
+  E9.api.cancelJump();
+  await jumpPromise;
+  ok('取消後沒有載滿 5128 條', E9.api.state.loaded < 5128, E9.api.state.loaded);
+  ok('取消後遮罩已隱藏',
+    (E9.document.getElementById('zqr-mask') || { style: {} }).style.display === 'none',
+    (E9.document.getElementById('zqr-mask') || { style: {} }).style.display);
+
+  // 16) #reader=N 这类显式位置优先于存档
+  const E10 = makeEnv({
+    contentMode: 'official',
+    preset: {
+      'zhihu-question-reader:263824222': JSON.stringify({ index: 10, id: '900010', order: 'default', ts: Date.now() }),
+    },
+  });
+  await E10.api.openPanel(320);
+  ok('显式位置覆盖存档位置（320 而非 10）', E10.api.state.savedIndex === 320, E10.api.state.savedIndex);
+  ok('显式位置加载到 320 条以上', E10.api.state.loaded > 320, E10.api.state.loaded);
+
+  console.log(`\n${pass} passed, ${fail} failed`);
+  process.exit(fail ? 1 : 0);
+})();

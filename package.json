@@ -1,0 +1,23 @@
+{
+  "name": "zhihu-custom-scripts",
+  "version": "0.0.0",
+  "private": true,
+  "description": "知乎自定义阅读脚本：自用合集",
+  "scripts": {
+    "check": "node tools/check-scripts.mjs",
+    "test": "node tools/run-tests.mjs",
+    "verify": "node tools/verify-scripts.mjs",
+    "hooks": "git config core.hooksPath .githooks",
+    "docs": "node tools/check-docs.mjs"
+  },
+  "license": "MIT",
+  "author": "SolitaryOrz",
+  "homepage": "https://github.com/SolitaryOrz/zhihu-custom-scripts",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/SolitaryOrz/zhihu-custom-scripts.git"
+  },
+  "bugs": {
+    "url": "https://github.com/SolitaryOrz/zhihu-custom-scripts/issues"
+  }
+}
