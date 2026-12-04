@@ -211,7 +211,8 @@ line = scroller.scrollTop + 80
 
 - 单文件 userscript，`(function () { 'use strict'; ... })()` 包裹，零运行时依赖
 - 注释用繁体中文；日志用英文 key，统一前缀 `[zhihu-question-reader]`
-- 新增状态集中放在 `state` 对象里，不挂隐式全局
+- 新增状态集中放在 `state` 对象里，不挂隐式全局；例外：跨函数的控制闸门（同步标志与 DOM 引用，
+  如 `jumping` / `maskEl` / `jumpCancelled` / `panelGen`）保持模块级 `let`，不视为数据状态
 - 新增 DOM 节点必须带 `zqr-` 前缀的 id 或 class
 - 不用 `any`（如未来引入 TypeScript），接口字段按「字段名做防御」的既有写法做兼容映射
 
@@ -237,11 +238,21 @@ line = scroller.scrollTop + 80
 
 - **现象**：打开阅读模式 → `Esc` 关闭 → 再次点击「阅读模式」，面板内没有任何内容（黑屏/空白）。
 - **复现**：任意问题页重复「打开 → 关闭 → 打开」即可。
-- **临时绕过**：刷新页面后重新打开。
-- **疑似原因**（未验证修复）：
+- **临时绕过**（0.1.0）：刷新页面后重新打开。
+- **原因**：
   `closePanel()` 销毁了面板 DOM 并把 `ui.body` 置空，但**没有重置内存里的 `state.items` / `state.cursor` / `state.isEnd`**。
   重新打开时 `jumpTo()` 看到 `state.items` 仍有旧数据（或按 id 命中旧条目），直接走「已加载范围内 → 滚动即可」分支；
   而新建的 `ui.body` 里没有任何卡片，`scrollToIndex()` 找不到节点，于是面板保持空白。
-- **修复方向**：在 `ensurePanel()` 新建面板时重置 `state.items/base/cursor/isEnd`（或让 `openPanel()` 强制重载第一批），
-  同时把 `maskEl` 等指向旧 DOM 的引用清掉。
-- **状态**：已知未修复（暂缓）。修复时请在本节更新状态，并在 `CHANGELOG.md` 记录。
+- **修复（0.1.1）**：
+  1. `closePanel()` 在写入位置之后重置执行期状态（`items` / `base` / `cursor` / `isEnd` / `loading`），
+     并清掉 `maskEl`、复位 `jumping` / `jumpCancelled`；
+  2. 增加面板代际 `panelGen`：`ensurePanel()` 与 `closePanel()` 各自自增，
+     `loadNext()` / `jumpTo()` 在关键节点比对代际，旧面板的异步任务直接放弃；
+     `scrollToIndex()` 不比对代际，靠 `ui.body` 存在性挡住销毁后的写入，
+     其延时校正回调由旧节点 `isConnected` 兜底，同样不会写到新面板；
+  3. `loadNext()` 的 `finally` 只在代际未变时复位 `loading`：关闭时若有在途加载，
+     `closePanel()` 已先释放 `loading`，旧请求收尾不得盖掉新面板正持有的锁，
+     否则「关闭 → 立即重开」的首屏会被残留 `loading` 拦下而再次空白；
+  4. 回归测试：`关闭面板后重新打开不应空白`（打开 → 关闭 → 重开，断言有内容）、
+     `关闭时有在途加载：重开应自动重新拉取`（挂起首屏请求 → 关闭 → 重开，断言自动加载）。
+- **状态**：已修复（0.1.1）。

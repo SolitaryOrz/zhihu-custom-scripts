@@ -158,7 +158,8 @@ function makeEnv(opts) {
 
   const ctx = {
     window: { addEventListener() {}, open() {}, innerHeight: 900 },
-    document, localStorage, location: loc, fetch: fetchMock,
+    document, localStorage, location: loc,
+    fetch: opts && opts.fetchInterceptor ? opts.fetchInterceptor(fetchMock) : fetchMock,
     URLSearchParams, URL, WeakMap, Set, Math, JSON, Date, Number, String, parseInt, isFinite,
     setTimeout, clearTimeout,
     console: { info: (...a) => console.log('INFO', ...a), log() {}, debug() {}, warn() {}, error: console.error, table() {} },
@@ -382,6 +383,46 @@ const ok = (n, c, extra) => { c ? pass++ : fail++; console.log((c ? 'PASS' : 'FA
   await E10.api.openPanel(320);
   ok('显式位置覆盖存档位置（320 而非 10）', E10.api.state.savedIndex === 320, E10.api.state.savedIndex);
   ok('显式位置加载到 320 条以上', E10.api.state.loaded > 320, E10.api.state.loaded);
+
+  // 17) 关闭面板后重新打开不应空白（SPEC §12.1 回归）
+  const E11 = makeEnv({ contentMode: 'official' });
+  await E11.api.openPanel();
+  ok('首次打开有内容', E11.api.state.loaded > 0, E11.api.state.loaded);
+  E11.api.closePanel();
+  ok('关闭后内存状态被重置', E11.api.state.loaded === 0, E11.api.state);
+  await E11.api.openPanel();
+  ok('重新打开后重新加载了内容', E11.api.state.loaded > 0, E11.api.state);
+  const body11 = E11.document.getElementById('zqr-body');
+  ok('重新打开后面板里有卡片',
+    !!body11 && body11.querySelectorAll('[data-zqr-index]').length > 0,
+    body11 && body11.querySelectorAll('[data-zqr-index]').length);
+
+  // 18) 關閉時有在途加載：重開應自動重新拉取，不被殘留的 loading 卡住（SPEC §12.1 競態回歸）
+  let release18;
+  const gate18 = new Promise((r) => { release18 = r; });
+  let gated18 = false;
+  const E12 = makeEnv({
+    contentMode: 'official',
+    fetchInterceptor: (base) => async (url) => {
+      const p = base(url);
+      if (!gated18) { gated18 = true; await gate18; }   // 只掛住第一個請求（首屏探測）
+      return p;
+    },
+  });
+  const pending18 = E12.api.openPanel();   // 首屏加載掛在半途（刻意不 await）
+  await wait(10);
+  ok('首屏请求已发出且被挂住', E12.calls.length === 1, E12.calls.length);
+  E12.api.closePanel();                    // 在途時關閉
+  release18();                             // 放行舊請求，並立刻重開（不等舊鏈收尾）
+  await E12.api.openPanel();
+  await wait(20);                          // 讓舊 abort 路徑與新首屏加載都走完
+  ok('重开后自动重新加载（loading 锁已释放）', E12.api.state.loaded === 100, E12.api.state);
+  const body12 = E12.document.getElementById('zqr-body');
+  ok('重开后面板里有卡片',
+    !!body12 && body12.querySelectorAll('[data-zqr-index]').length > 0,
+    body12 && body12.querySelectorAll('[data-zqr-index]').length);
+  ok('重开后有发出新的请求', E12.calls.length >= 3, E12.calls.length);
+  void pending18;
 
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         知乎简易沉浸式阅读
 // @namespace    https://github.com/SolitaryOrz/zhihu-custom-scripts
-// @version      0.1.0
+// @version      0.1.1
 // @description  把知乎问题页换成可跳转、可续读的沉浸式阅读面板（非官方）
 // @author       SolitaryOrz
 // @match        https://www.zhihu.com/question/*
@@ -19,7 +19,7 @@
   'use strict';
 
   // ---------------- 參數 ----------------
-  const VERSION = '0.1.0';
+  const VERSION = '0.1.1';
   const LIMITS_KEY = 'zhihu-question-reader:limits';
   const DEFAULT_LIMITS = { answer: 100, root: 20, child: 20 };
   const limits = Object.assign({}, DEFAULT_LIMITS);
@@ -63,6 +63,12 @@
     variant: 0,      // 目前哪個 include 變體有效
     savedIndex: 0,
   };
+
+  /** 清空已渲染緩衝：`items` 與 `base` 必須成對歸零（卡片序號 = base + items 內偏移），不可只清其一 */
+  function resetBuffer() {
+    state.items = [];
+    state.base = 0;
+  }
 
   // ---------------- 存檔 ----------------
   function loadJSON(key) {
@@ -737,11 +743,17 @@
     const append = !opts || opts.append !== false;
     if (state.loading) return false;
     if (state.isEnd && append) return false;
+    if (!ui.body) return false;
+    const gen = panelGen;
 
     state.loading = true;
     if (append) statusText('加载中…');
     try {
       const json = await fetchBatch(state.cursor, undefined);
+      if (isStale(gen)) {
+        console.info('[zhihu-question-reader] load aborted: panel closed');
+        return false;
+      }
       const rawItems = (json && json.data) || [];
       const paging = (json && json.paging) || {};
       if (paging.totals != null) state.total = paging.totals;
@@ -752,8 +764,7 @@
 
       if (!append) {
         ui.body.innerHTML = '';
-        state.items = [];
-        state.base = 0;
+        resetBuffer();
       }
       const batchStart = state.base + state.items.length;
       const added = appendItems(rawItems, batchStart);
@@ -768,11 +779,19 @@
       console.info('[zhihu-question-reader] load failed', e);
       return false;
     } finally {
-      state.loading = false;
+      // 只復位本代際的 loading：面板已關閉/換代時，loading 已由 closePanel 釋放並可能被新面板持有，
+      // 舊加載若無條件復位，會蓋掉新面板的加載鎖（見 SPEC §12.1）
+      if (gen === panelGen) state.loading = false;
     }
   }
 
   let jumping = false;
+  let panelGen = 0;   // 每次開/關面板自增，舊的非同步任務據此放棄
+
+  /** 面板是否已換代或已銷毀：舊面板的非同步任務據此放棄，不寫新面板或已拆掉的 DOM（見 SPEC §12.1） */
+  function isStale(gen) {
+    return gen !== panelGen || !ui.body;
+  }
 
   /** 跳到第 index 條（1-based）；給了 targetId 就以 id 為準（排序變動也能落回同一條） */
   // ---- 跳轉遮罩 ----
@@ -884,6 +903,10 @@
    * 並在 60ms / 400ms 後各校正一次（圖片、字體撐開高度後位置會變）。
    */
   function scrollToIndex(idx, retry) {
+    if (!ui.body) {
+      console.info('[zhihu-question-reader] scroll skipped: panel closed');
+      return false;
+    }
     // 注意：querySelectorAll 回傳 NodeList，沒有 .find，必須先轉陣列
     const card = Array.from(ui.body.querySelectorAll('[data-zqr-index]')).find(
       (el) => parseInt(el.getAttribute('data-zqr-index'), 10) === idx
@@ -948,6 +971,7 @@
    */
   async function jumpTo(index, targetId) {
     ensurePanel();
+    const gen = panelGen;
     console.info('[zhihu-question-reader] jumpTo', index, 'id=' + (targetId || '-'),
       'loaded=' + state.items.length, 'jumping=' + jumping, 'isEnd=' + state.isEnd);
     if (jumping) {
@@ -971,6 +995,10 @@
     try {
       showMask('正在加载到第 ' + (want + 1) + ' 条… 已载 ' + state.items.length);
       for (let guard = 0; guard < 400; guard++) {
+        if (isStale(gen)) {
+          console.info('[zhihu-question-reader] jump aborted: panel closed');
+          return false;
+        }
         if (jumpCancelled) { toast('已取消跳转'); break; }
         if (state.isEnd) break;
 
@@ -1099,6 +1127,7 @@
 
   function ensurePanel() {
     if (ui.root) return;
+    panelGen += 1;
     lockScroll();
     ensureStyle();
 
@@ -1188,7 +1217,19 @@
     unlockScroll();
     const idx = topVisibleIndex();
     state.savedIndex = idx;
-    writePos(idx);
+    writePos(idx);              // 必須在清空 state.items 之前（writePos 會用 items 反查回答 id）
+
+    // 重置執行期狀態：新面板是全新的 DOM，舊的 items/cursor 不能再被沿用，
+    // 否則重開時 jumpTo 會命中「已載入範圍」而跳過加載，畫面空白（見 SPEC §12.1）
+    panelGen += 1;
+    resetBuffer();
+    state.cursor = '';
+    state.isEnd = false;
+    state.loading = false;      // 釋放在途加載的鎖：舊請求未返回時重開，新面板首屏不能被殘留的 loading 擋住
+    maskEl = null;
+    jumpCancelled = false;
+    jumping = false;
+
     if (ui.root) ui.root.remove();
     if (ui.btn) ui.btn.remove();
     ui.root = null;
