@@ -38,6 +38,12 @@ npm test         # 回归测试
 
 改了 `.user.js` 却没改同目录 `SPEC.md` 或没 bump `@version` 时，pre-commit 钩子会拦下提交。
 
+## 分支约定
+
+- `main` 是发布分支：只接受来自 `dev` 的 fast-forward 合并（合并 + push 即发布，用户自动更新走 main 的 raw 地址）；
+- 一切改动（代码、测试、文档）先在 `dev` 提交，禁止 checkout `main` 直接修改或提交；
+- 紧急修复同样走 `dev`，再 FF 到 `main`，不开例外。
+
 ## 硬性禁止
 
 - 不把 Cookie、抓包请求头（`z_c0`、`_xsrf`、`x-zse-96` 等）写进仓库任何文件
