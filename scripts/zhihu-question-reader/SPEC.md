@@ -13,6 +13,7 @@
 | 可取消 | 跳转过程有遮罩，取消后停在已加载位置，不白屏、不报错 |
 | 可回看 | 跳转后不裁剪已渲染内容，向上滚动能看到前面的条目 |
 | 位置恢复 | 刷新/重开面板能回到上次读到的位置，排序变化时靠回答 id 校正 |
+| 评论信息还原 | 根评论显示「置顶 / 作者」标识与「时间 · 赞 · 热评 · IP 属地」；子回复显示「作者」与「回复 对象」，直接回复根评论不标对象 |
 | 只读 | 不实现点赞/发评论/关注等写操作 |
 
 ## 2. 非目标
@@ -59,6 +60,36 @@ GET ?order_by=score&limit=20&offset=<token>
    自己用「已载条数」当 offset 会导致重复或报错。
 3. 结束判断优先级：`paging.is_end === true`（或顶层 `is_end`）> 没有 `paging.next` > 已载条数 ≥ `totals` > 条数不足一页。
 4. 响应里内嵌前若干条 `child_comments`，用于首屏预览。
+5. **评论对象的展示字段**（`data[]`、内嵌 `child_comments[]` 与子回复接口同构；全部按可选字段处理，缺失就省略对应标识）：
+
+   | 字段 | 含义 | 用在哪 |
+   |---|---|---|
+   | `is_author` | 评论者是否为当前回答的作者 | 「作者」标识（根评论、子回复都显示） |
+   | `hot`（兼容 `is_hot`） | 是否被标为热门评论 | 「热评」标识（根评论、子回复都显示） |
+   | `top` / `is_author_top` | 是否置顶 / 是否作者置顶 | 根评论头部「置顶」（子回复不显示） |
+   | `created_time` | 创建时间，Unix 秒 | 正文下方的 `YYYY-MM-DD`（本地时区） |
+   | `comment_tag[]` 中 `type=ip_info` | IP 属地 | 根评论正文下方末位；子回复不显示 |
+   | `reply_to_author.name` | 被回复者昵称 | 子回复头部「回复 B」 |
+   | `reply_comment_id` / `reply_root_comment_id` | 直接回复的评论 id / 所属根评论 id | 判定楼中楼：两值相等 = 回复根评论，不显示对象；不等 = 回复楼中楼 |
+
+   渲染布局（与原站对齐）：
+
+   ```
+   根评论：[置顶] 用户A [作者]
+           正文
+           时间 · N 赞 · [热评] · IP属地
+
+   子回复：用户A [作者] 回复 用户B
+           正文
+           时间 · N 赞 · [热评]
+   ```
+
+   边界规则：
+
+   - 布尔字段按 JSON 布尔处理（仅 `true` 生效），避免 `"false"` 之类的字符串被误判为真；字段缺失即不渲染对应标识。
+   - `reply_to_author.name` 存在但两个 `reply_*_id` 都缺失时，按「回复楼中楼」处理
+     （comment_v5 对直接回复根评论一般不返回 `reply_to_author`）；两 id 相等则一律不显示。
+   - 旧接口 `/api/v4/answers/{aid}/comments` 兜底时字段更少，同样按缺失处理，不影响作者名/赞数/正文渲染。
 
 ### 3.3 子回复：`/api/v4/comment_v5/comment/{cid}/child_comment`
 
@@ -68,6 +99,9 @@ GET ?order_by=ts&limit=20&offset=<token>
 
 分页语义与根评论一致。点「查看全部 N 条回复」时**整段清空重拉**（offset 传空），
 避免和首屏内嵌的前两条重复。
+
+字段与渲染映射同 §3.2 第 5 条。子回复的 `reply_to_author` 只在「回复楼中楼」时出现；
+回复根评论时 `reply_comment_id == reply_root_comment_id`，不显示回复对象（与原站一致）。
 
 ### 3.4 展开全文：`/api/v4/answers/{aid}?include=content`
 
@@ -163,11 +197,12 @@ line = scroller.scrollTop + 80
 
 ## 8. 测试策略
 
-`tests/zhihu-question-reader.test.js` 用自制的**假 DOM + 假 fetch** 跑 85 条用例（脚本本体在同目录的 `zhihu-question-reader.user.js`），覆盖：
+`tests/zhihu-question-reader.test.js` 用自制的**假 DOM + 假 fetch** 跑 105 条用例（脚本本体在同目录的 `zhihu-question-reader.user.js`），覆盖：
 
 - 游标链推进、跳转、越界夹取、取消
 - include 变体降级、信封解包、非回答卡过滤
-- 评论分页（不透明 token）、子回复替换预览
+- 评论分页（不透明 token）、子回复替换预览、评论标识（作者 / 热评 / 置顶 / 时间 / IP 属地）与楼中楼回复对象
+- 兜底字段（`is_author_top` / `is_hot`）、缺 reply id 的楼中楼、旧接口降级时标识省略
 - 位置存储与 id 校正、滚动锁定、limit 配置
 
 **假 DOM 刻意保留了真实浏览器的坑**：

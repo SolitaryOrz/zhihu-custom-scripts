@@ -100,8 +100,12 @@ function makeEnv(opts) {
     if (url.indexOf('/child_comment') >= 0) {
       return { ok: true, status: 200, json: async () => ({
         data: [
-          { id: 111, content: '子回复A', author: { name: '乙' }, like_count: 1 },
-          { id: 112, content: '子回复B', author: { name: '戊' }, like_count: 0 },
+          { id: 111, content: '子回复A', author: { name: '乙' }, like_count: 1,
+            is_author: true, hot: true, created_time: 1700007200,
+            comment_tag: [{ type: 'ip_info', text: '四川' }],
+            reply_to_author: { name: '甲' }, reply_comment_id: '999', reply_root_comment_id: '1' },
+          { id: 112, content: '子回复B', author: { name: '戊' }, like_count: 0,
+            created_time: 1700010800, reply_comment_id: '1', reply_root_comment_id: '1' },
         ],
         paging: env.commentMode === 'endButNext'
           ? { is_end: true, next: 'https://www.zhihu.com/api/v4/comment_v5/comment/1/child_comment?order_by=ts&limit=20&offset=5_999_0' }
@@ -109,6 +113,7 @@ function makeEnv(opts) {
       }) };
     }
     if (url.indexOf('/comment_v5/') >= 0) {
+      if (env.commentMode === 'legacy') return { ok: false, status: 403 };
       const u = new URL(url, 'https://www.zhihu.com');
       const off = u.searchParams.get('offset') || '';
       if (off === '5_11382015520_0') {
@@ -120,15 +125,43 @@ function makeEnv(opts) {
       return { ok: true, status: 200, json: async () => ({
         data: [
           { id: 1, content: '评论一', author: { name: '甲' }, like_count: 5,
-            child_comments: [{ id: 11, content: '回复一条', author: { name: '乙' }, like_count: 1 }],
+            is_author: true, hot: true, top: true,
+            created_time: 1700000000,
+            comment_tag: [{ type: 'ip_info', text: '广东' }],
+            child_comments: [
+              { id: 11, content: '回复一条', author: { name: '乙' }, like_count: 1,
+                is_author: true, hot: true, created_time: 1700003600,
+                comment_tag: [{ type: 'ip_info', text: '四川' }],
+                reply_to_author: { name: '甲' }, reply_comment_id: '999', reply_root_comment_id: '1' },
+              { id: 12, content: '直接回复根评论', author: { name: '己' }, like_count: 0,
+                created_time: 1700006800, reply_comment_id: '1', reply_root_comment_id: '1' },
+            ],
             child_comment_count: 3 },
-          { id: 2, content: '评论二', author: { name: '丙' }, like_count: 2 },
+          { id: 2, content: '评论二', author: { name: '丙' }, like_count: 2,
+            created_time: 1700010400,
+            comment_tag: [{ type: 'ip_info', text: '湖南' }] },
+          { id: 4, content: '评论三', author: { name: '庚' }, like_count: 0,
+            is_author_top: true, is_hot: true,
+            created_time: 1700014000,
+            reply_to_author: { name: '某人' },
+            child_comments: [
+              { id: 41, content: '缺 reply id 的楼中楼', author: { name: '辛' }, like_count: 0,
+                created_time: 1700014400, reply_to_author: { name: '庚' } },
+            ],
+            child_comment_count: 1 },
         ],
         paging: env.commentMode === 'endButNext'
           ? { totals: 42, is_end: true, next: 'https://www.zhihu.com/api/v4/comment_v5/answers/900000/root_comment?order_by=score&limit=20&offset=5_11382015520_0' }
           : env.commentMode === 'totalsReached'
             ? { totals: 2, is_end: false, next: 'https://www.zhihu.com/api/v4/comment_v5/answers/900000/root_comment?order_by=score&limit=20&offset=5_11382015520_0' }
             : { totals: 42, is_end: false, next: 'https://www.zhihu.com/api/v4/comment_v5/answers/900000/root_comment?order_by=score&limit=20&offset=5_11382015520_0' },
+      }) };
+    }
+    if (url.indexOf('/answers/900000/comments') >= 0) {
+      // 旧接口兜底：只有作者/赞数这类基础字段，没有作者标识、热评、时间、IP
+      return { ok: true, status: 200, json: async () => ({
+        data: [{ id: 21, content: '旧接口评论', author: { name: '旧甲' }, voteup_count: 7 }],
+        paging: { is_end: true },
       }) };
     }
     if (url.indexOf('/answers/') >= 0) {
@@ -172,6 +205,21 @@ function makeEnv(opts) {
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 let pass = 0, fail = 0;
 const ok = (n, c, extra) => { c ? pass++ : fail++; console.log((c ? 'PASS' : 'FAIL') + '  ' + n + (c ? '' : '  ← ' + JSON.stringify(extra))); };
+
+// 假 DOM 的 textContent 不會聚合子節點，這裡手動把整棵子樹的文本拼起來再斷言
+function textOf(node) {
+  if (!node) return '';
+  let out = typeof node.textContent === 'string' ? node.textContent : '';
+  for (const child of node.children || []) out += textOf(child);
+  return out;
+}
+
+// 假 DOM 的 querySelector 只支援 [attr] 存在性，按評論 id 取節點只能自己遍歷
+function findComment(root, cid) {
+  if (!root) return null;
+  const rows = Array.from(root.querySelectorAll('.zqr-comment'));
+  return rows.find((n) => n.getAttribute('data-zqr-cid') === String(cid)) || null;
+}
 
 (async () => {
   // 1) 首次请求用 target.content 变体；无正文自动降级到官方 include
@@ -224,6 +272,60 @@ const ok = (n, c, extra) => { c ? pass++ : fail++; console.log((c ? 'PASS' : 'FA
   ok('首屏 offset 为空', /offset=$/.test(cUrl), cUrl);
   ok('渲染了两条评论', box1 && box1.querySelectorAll('.zqr-comment').length >= 3, box1 && box1.querySelectorAll('.zqr-comment').length);
   ok('渲染了子回复', box1 && box1.querySelectorAll('.zqr-reply').length >= 1, box1 && box1.querySelectorAll('.zqr-reply').length);
+
+  // 4.5.1) 評論標識與信息層級：作者 / 置頂 / 熱評 / 時間 / IP 屬地 / 回覆對象
+  const rootRows = Array.from(box1.querySelectorAll('.zqr-comment'))
+    .filter((n) => String(n.className || '').indexOf('zqr-reply') < 0);
+  const firstRoot = rootRows[0];
+  const firstHead = firstRoot && firstRoot.querySelector('.zqr-chead');
+  ok('根评论头部有「置顶」与「作者」标识',
+    textOf(firstHead).indexOf('置顶') >= 0 && textOf(firstHead).indexOf('作者') >= 0, textOf(firstHead));
+  const firstMeta = firstRoot && firstRoot.querySelector('.zqr-cmeta');
+  ok('根评论 meta 有赞数 / 热评 / IP 属地',
+    textOf(firstMeta).indexOf('5 赞') >= 0 && textOf(firstMeta).indexOf('热评') >= 0 &&
+    textOf(firstMeta).indexOf('广东') >= 0, textOf(firstMeta));
+  const firstTime = firstRoot && firstRoot.querySelector('.zqr-ctime');
+  ok('根评论显示 YYYY-MM-DD 时间',
+    !!firstTime && /^\d{4}-\d{2}-\d{2}$/.test(firstTime.textContent), firstTime && firstTime.textContent);
+  const previewReplies = firstRoot ? Array.from(firstRoot.querySelectorAll('.zqr-reply')) : [];
+  const replyRow = findComment(firstRoot, 11);
+  const replyHead = replyRow && replyRow.querySelector('.zqr-chead');
+  ok('首屏子回复有「作者」标识',
+    textOf(replyHead).indexOf('作者') >= 0, textOf(replyHead));
+  ok('子回复头部标出回复对象（A 回复 B）',
+    textOf(replyHead).indexOf('回复 甲') >= 0, textOf(replyHead));
+  const replyMeta = replyRow && replyRow.querySelector('.zqr-cmeta');
+  ok('子回复 meta 有热评、不渲染 IP 属地',
+    textOf(replyMeta).indexOf('热评') >= 0 && textOf(replyMeta).indexOf('四川') < 0, textOf(replyMeta));
+  const directRow = findComment(firstRoot, 12);
+  ok('直接回复根评论不显示回复对象',
+    textOf(directRow && directRow.querySelector('.zqr-chead')).indexOf('回复') < 0,
+    textOf(directRow && directRow.querySelector('.zqr-chead')));
+  ok('首屏预览了两条子回复', previewReplies.length === 2, previewReplies.length);
+  const secondRoot = rootRows[1];
+  ok('无标识的根评论不渲染置顶 / 作者 / 热评',
+    textOf(secondRoot && secondRoot.querySelector('.zqr-chead')).indexOf('作者') < 0 &&
+    textOf(secondRoot && secondRoot.querySelector('.zqr-chead')).indexOf('置顶') < 0 &&
+    textOf(secondRoot && secondRoot.querySelector('.zqr-cmeta')).indexOf('热评') < 0,
+    textOf(secondRoot && secondRoot.querySelector('.zqr-chead')));
+  ok('无标识的根评论仍显示 IP 属地',
+    textOf(secondRoot && secondRoot.querySelector('.zqr-cmeta')).indexOf('湖南') >= 0,
+    textOf(secondRoot && secondRoot.querySelector('.zqr-cmeta')));
+
+  // 4.5.2) 兜底映射与边界：is_author_top / is_hot、根评论不标回复对象、缺 reply id 的楼中楼
+  const badgeRoot = rootRows[2];
+  const badgeHead = badgeRoot && badgeRoot.querySelector('.zqr-chead');
+  const badgeMeta = badgeRoot && badgeRoot.querySelector('.zqr-cmeta');
+  ok('is_author_top / is_hot 兜底映射出生效（置顶 + 热评）',
+    textOf(badgeHead).indexOf('置顶') >= 0 && textOf(badgeMeta).indexOf('热评') >= 0,
+    textOf(badgeHead) + ' | ' + textOf(badgeMeta));
+  ok('根评论不渲染回复对象（depth=0 防御）',
+    textOf(badgeHead).indexOf('回复') < 0, textOf(badgeHead));
+  const noIdReply = findComment(badgeRoot, 41);
+  ok('两个 reply id 都缺但 reply_to_author 有名字时仍标出对象',
+    textOf(noIdReply && noIdReply.querySelector('.zqr-chead')).indexOf('回复 庚') >= 0,
+    textOf(noIdReply && noIdReply.querySelector('.zqr-chead')));
+
   const foot1 = box1 && box1.querySelector('[data-zqr-foot]');
   ok('显示评论总数 42', foot1 && /42/.test(foot1.textContent), foot1 && foot1.textContent);
   const moreC = box1 && Array.from(box1.querySelectorAll('button')).find((b) => b.textContent === '加载更多评论');
@@ -249,10 +351,43 @@ const ok = (n, c, extra) => { c ? pass++ : fail++; console.log((c ? 'PASS' : 'FA
     ok('首屏 offset 为空', /offset=$/.test(childUrl), childUrl);
     const holder = card1.querySelector('.zqr-children');
     ok('回覆容器被整段替换为 2 条', holder && holder.children.length === 2, holder && holder.children.length);
+    const loadedRows = holder ? Array.from(holder.querySelectorAll('.zqr-comment')) : [];
+    const rowA = findComment(holder, 111);
+    const headA = rowA && rowA.querySelector('.zqr-chead');
+    ok('分页加载的子回复同样有「作者」与回复对象',
+      textOf(headA).indexOf('作者') >= 0 && textOf(headA).indexOf('回复 甲') >= 0, textOf(headA));
+    const metaA = rowA && rowA.querySelector('.zqr-cmeta');
+    ok('分页加载的子回复 meta 有热评、不渲染 IP 属地',
+      textOf(metaA).indexOf('热评') >= 0 && textOf(metaA).indexOf('四川') < 0, textOf(metaA));
+    const rowB = findComment(holder, 112);
+    ok('分页里回复根评论的子回复不显示回复对象',
+      textOf(rowB && rowB.querySelector('.zqr-chead')).indexOf('回复') < 0,
+      textOf(rowB && rowB.querySelector('.zqr-chead')));
+    ok('分页后仍只有两条子回复', loadedRows.length === 2, loadedRows.length);
     ok('到底后按钮消失',
       !Array.from(box1.querySelectorAll('button')).some((b) => /^查看全部|加载更多回复/.test(b.textContent)),
       Array.from(box1.querySelectorAll('button')).map((b) => b.textContent));
   }
+
+  // 4.7) 旧接口兜底：字段缺失时静默省略标识，不影响渲染
+  const E16 = makeEnv({ contentMode: 'official', commentMode: 'legacy' });
+  await E16.api.jumpTo(1);
+  const card16 = E16.document.getElementById('zqr-body').querySelectorAll('[data-zqr-index]')[0];
+  const acts16 = card16.children.filter((c) => c.className === 'zqr-actions')[0];
+  acts16.children.find((c) => /^评论/.test(c.textContent)).click();
+  await wait(80);
+  ok('comment_v5 403 时退回旧接口',
+    E16.calls.some((u) => u.indexOf('/api/v4/answers/900000/comments') >= 0),
+    E16.calls.filter((u) => u.indexOf('comment') >= 0));
+  const box16 = card16.querySelector('[data-zqr-cbox]');
+  const legacyRow = findComment(box16, 21);
+  ok('旧接口评论无标识也不报错',
+    !!legacyRow && box16.querySelectorAll('.zqr-ctag').length === 0,
+    legacyRow && textOf(legacyRow.querySelector('.zqr-chead')));
+  ok('旧接口评论仍显示作者与赞数',
+    !!legacyRow && textOf(legacyRow.querySelector('.zqr-chead')).indexOf('旧甲') >= 0 &&
+    textOf(legacyRow.querySelector('.zqr-cmeta')).indexOf('7 赞') >= 0,
+    legacyRow && textOf(legacyRow.querySelector('.zqr-cmeta')));
 
   // 5) 展开全文：按需拉单条回答
   const moreBtn = actions2.children.find((c) => c.textContent === '展开全文');

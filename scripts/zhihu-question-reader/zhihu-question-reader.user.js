@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         知乎简易沉浸式阅读
 // @namespace    https://github.com/SolitaryOrz/zhihu-custom-scripts
-// @version      0.1.2
+// @version      0.1.3
 // @description  把知乎问题页换成可跳转、可续读的沉浸式阅读面板（非官方）
 // @author       SolitaryOrz
 // @match        https://www.zhihu.com/question/*
@@ -19,7 +19,7 @@
   'use strict';
 
   // ---------------- 參數 ----------------
-  const VERSION = '0.1.2';
+  const VERSION = '0.1.3';
   const LIMITS_KEY = 'zhihu-question-reader:limits';
   const DEFAULT_LIMITS = { answer: 100, root: 20, child: 20 };
   const limits = Object.assign({}, DEFAULT_LIMITS);
@@ -247,7 +247,18 @@
         font-size: 13px; color: ${c.fg}; }
       .zqr-comment { padding: 6px 0; border-bottom: 1px solid ${c.line}; }
       .zqr-reply { margin-left: 16px; padding-left: 12px; border-left: 2px solid ${c.line}; border-bottom: 0; }
-      .zqr-cmeta { color: ${c.muted}; font-size: 12px; margin-bottom: 2px; }
+      .zqr-chead { color: ${c.fg}; font-size: 13px; margin-bottom: 4px; }
+      .zqr-cname { font-weight: 600; }
+      .zqr-cto { color: ${c.muted}; margin-left: 4px; }
+      .zqr-ctag { display: inline-block; margin: 0 4px; padding: 0 4px; border-radius: 3px;
+        font-size: 11px; line-height: 16px; vertical-align: 1px; }
+      .zqr-ctag:first-child { margin-left: 0; }
+      .zqr-ctag-top { color: ${c.muted}; border: 1px solid ${c.line}; }
+      .zqr-ctag-author { color: ${c.link};
+        background: ${dark ? 'rgba(138,180,248,.12)' : 'rgba(23,81,153,.08)'}; }
+      .zqr-ctag-hot { color: ${c.muted}; background: ${c.hover}; }
+      .zqr-cip { color: ${c.muted}; }
+      .zqr-cmeta { color: ${c.muted}; font-size: 12px; margin: 4px 0 2px; }
       .zqr-status { padding: 18px 20px; color: ${c.muted}; font-size: 13px; text-align: center; }
       #zqr-mask { position: absolute; inset: 0; display: none; z-index: 9;
         align-items: center; justify-content: center; background: rgba(0,0,0,.45); }
@@ -391,6 +402,46 @@
     }
   }
 
+  /** 評論時間：Unix 秒 → 本地 YYYY-MM-DD（原站的展示粒度） */
+  function formatCommentTime(sec) {
+    const n = Number(sec);
+    if (!Number.isFinite(n) || n <= 0) return '';
+    const d = new Date(n * 1000);
+    const pad = (v) => (v < 10 ? '0' + v : String(v));
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+  }
+
+  /** IP 屬地：comment_v5 把它放在 comment_tag 裡，type = ip_info */
+  function commentIpLocation(c) {
+    const tags = Array.isArray(c.comment_tag) ? c.comment_tag : [];
+    for (const tag of tags) {
+      if (tag && tag.type === 'ip_info' && tag.text) return String(tag.text);
+    }
+    return '';
+  }
+
+  /** 帶 class 的 span；評論頭部、標籤與 meta 共用 */
+  function textSpan(cls, text) {
+    const el = document.createElement('span');
+    el.className = cls;
+    el.textContent = text;
+    return el;
+  }
+
+  /** 體檢用：從一條評論對象摘出常用字段（root_comment / child_comment 共用） */
+  function probeCommentFields(c) {
+    const raw = c || {};
+    return {
+      isAuthor: raw.is_author,
+      hot: raw.hot,
+      top: raw.top,
+      createdTime: raw.created_time,
+      ip: commentIpLocation(raw),
+      replyTo: raw.reply_to_author && raw.reply_to_author.name,
+      replyIds: (raw.reply_comment_id || '-') + ' / ' + (raw.reply_root_comment_id || '-'),
+    };
+  }
+
   /** 欄位名做防禦：不同端點給的 key 不太一樣 */
   function normalizeComment(c) {
     const author = (c.author && (c.author.name || c.author.display_name)) || c.author_name || '匿名';
@@ -399,7 +450,51 @@
       : (c.voteup_count != null ? c.voteup_count : 0);
     const children = Array.isArray(c.child_comments) ? c.child_comments : [];
     const childCount = c.child_comment_count != null ? c.child_comment_count : children.length;
-    return { id: c.id, author, content, likes, children, childCount };
+
+    // 樓中樓判定（SPEC §3.2 第 5 條）：直接回覆根評論時 reply_comment_id 與
+    // reply_root_comment_id 相同，原站不顯示回覆對象；只有回覆別人的回覆才顯示。
+    const replyId = c.reply_comment_id != null ? String(c.reply_comment_id) : '';
+    const rootId = c.reply_root_comment_id != null ? String(c.reply_root_comment_id) : '';
+    const replyToName = (c.reply_to_author && (c.reply_to_author.name || c.reply_to_author.display_name)) || '';
+    const sameAsRoot = !!(replyId && rootId && replyId === rootId);
+
+    return {
+      id: c.id, author, content, likes, children, childCount,
+      isAuthor: c.is_author === true,
+      hot: c.hot === true || c.is_hot === true,
+      top: c.top === true || c.is_author_top === true,
+      time: formatCommentTime(c.created_time),
+      ip: commentIpLocation(c),
+      replyToName: replyToName && !sameAsRoot ? replyToName : '',
+    };
+  }
+
+  /** 頭部：根評論「[置頂] 作者 [作者標籤]」；子回覆「作者 [作者標籤] 回覆 對象」 */
+  function buildCommentHead(c, depth) {
+    const head = document.createElement('div');
+    head.className = 'zqr-chead';
+    // 置頂只掛在根評論上；子回覆沒有置頂概念
+    if (!depth && c.top) head.appendChild(textSpan('zqr-ctag zqr-ctag-top', '置顶'));
+    head.appendChild(textSpan('zqr-cname', c.author));
+    if (c.isAuthor) head.appendChild(textSpan('zqr-ctag zqr-ctag-author', '作者'));
+    if (depth && c.replyToName) head.appendChild(textSpan('zqr-cto', '回复 ' + c.replyToName));
+    return head;
+  }
+
+  /** 正文下方一行：時間 · N 贊 · 熱評 · IP 屬地（子回覆不顯示 IP） */
+  function buildCommentMeta(c, depth) {
+    const line = document.createElement('div');
+    line.className = 'zqr-cmeta';
+    const parts = [];
+    if (c.time) parts.push(textSpan('zqr-ctime', c.time));
+    parts.push(textSpan('zqr-clikes', c.likes + ' 赞'));
+    if (c.hot) parts.push(textSpan('zqr-ctag zqr-ctag-hot', '热评'));
+    if (!depth && c.ip) parts.push(textSpan('zqr-cip', c.ip));
+    for (let i = 0; i < parts.length; i++) {
+      if (i) line.appendChild(document.createTextNode(' · '));
+      line.appendChild(parts[i]);
+    }
+    return line;
   }
 
   function buildComment(raw, depth) {
@@ -408,16 +503,15 @@
     row.className = depth ? 'zqr-comment zqr-reply' : 'zqr-comment';
     row.setAttribute('data-zqr-cid', String(c.id || ''));
 
-    const meta = document.createElement('div');
-    meta.className = 'zqr-cmeta';
-    meta.textContent = (depth ? c.author + ' 回复 · ' : c.author + ' · ') + c.likes + ' 赞';
-    row.appendChild(meta);
+    row.appendChild(buildCommentHead(c, depth));
 
     const body = document.createElement('div');
     body.className = 'RichText ztext';
     body.innerHTML = c.content || '';
     fixContent(body);
     row.appendChild(body);
+
+    row.appendChild(buildCommentMeta(c, depth));
     return row;   // 回傳節點；資料另外用 normalizeComment 取
   }
 
@@ -496,21 +590,8 @@
 
   function renderRootComment(box, raw) {
     const c = normalizeComment(raw);
-    const wrap = document.createElement('div');
-    wrap.className = 'zqr-comment';
-    wrap.setAttribute('data-zqr-cid', String(c.id || ''));
-
-    // 頭部：作者 + 讚 + 正文
-    const meta = document.createElement('div');
-    meta.className = 'zqr-cmeta';
-    meta.textContent = c.author + ' · ' + c.likes + ' 赞';
-    wrap.appendChild(meta);
-
-    const body = document.createElement('div');
-    body.className = 'RichText ztext';
-    body.innerHTML = c.content || '';
-    fixContent(body);
-    wrap.appendChild(body);
+    // 頭部 / 正文 / 時間·讚·熱評·IP 都走 buildComment，避免根評論與子回覆兩套頭部
+    const wrap = buildComment(raw, 0);
 
     const holder = document.createElement('div');
     holder.className = 'zqr-children';
@@ -634,14 +715,14 @@
       const json = await fetchChildComments(commentId, '');
       const list = (json && json.data) || [];
       const first = list[0] || {};
-      const info = {
+      const info = Object.assign({
         n: list.length,
         isEnd: json.paging && json.paging.is_end,
         nextOffset: nextOffsetToken(json),
         keys: Object.keys(first).join(',').slice(0, 200),
         hasContent: !!first.content,
         childCount: first.child_comment_count,
-      };
+      }, probeCommentFields(first));
       if (console.table) console.table([info]);
       return info;
     } catch (e) {
@@ -661,7 +742,8 @@
       const list = (json && json.data) || [];
       const first = list[0] || {};
       const child = (first.child_comments || [])[0] || {};
-      const info = {
+      const childFields = probeCommentFields(child);
+      const info = Object.assign({
         n: list.length,
         totals: json.paging && json.paging.totals,
         isEnd: json.paging && json.paging.is_end,
@@ -670,7 +752,12 @@
         hasContent: !!first.content,
         childCountKey: first.child_comment_count,
         childKeys: child && Object.keys(child).join(',').slice(0, 120),
-      };
+      }, probeCommentFields(first), {
+        childIsAuthor: childFields.isAuthor,
+        childHot: childFields.hot,
+        childReplyTo: childFields.replyTo,
+        childReplyIds: childFields.replyIds,
+      });
       if (console.table) console.table([info]);
       return info;
     } catch (e) {
