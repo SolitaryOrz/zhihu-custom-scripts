@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         知乎简易沉浸式阅读
 // @namespace    https://github.com/SolitaryOrz/zhihu-custom-scripts
-// @version      0.1.1
+// @version      0.1.2
 // @description  把知乎问题页换成可跳转、可续读的沉浸式阅读面板（非官方）
 // @author       SolitaryOrz
 // @match        https://www.zhihu.com/question/*
@@ -19,7 +19,7 @@
   'use strict';
 
   // ---------------- 參數 ----------------
-  const VERSION = '0.1.1';
+  const VERSION = '0.1.2';
   const LIMITS_KEY = 'zhihu-question-reader:limits';
   const DEFAULT_LIMITS = { answer: 100, root: 20, child: 20 };
   const limits = Object.assign({}, DEFAULT_LIMITS);
@@ -164,7 +164,14 @@
   /** 換 include 變體直到拿到 target.content，拿不到就用 excerpt */
   async function fetchBatch(cursor, offset) {
     let lastErr = null;
+    const gen = panelGen;
     for (let v = state.variant; v < INCLUDE_VARIANTS.length; v++) {
+      if (isStale(gen)) {
+        // 面板已關閉/換代：舊任務不得續走變體，否則會改寫新面板正持有的 state.variant
+        // 並多發請求（空 include 會讓後續批次只剩摘要），見 SPEC §12.1
+        console.info('[zhihu-question-reader] variant walk aborted: panel closed');
+        break;
+      }
       state.variant = v;
       try {
         const json = await fetchJson(buildUrl({ cursor, sessionId: state.sessionId, offset }));
@@ -775,6 +782,11 @@
       setTimeout(maybePrefetch, 0);
       return added > 0 || rawItems.length > 0;
     } catch (e) {
+      if (isStale(gen)) {
+        // 舊任務的失敗收尾不得把「加载失败」寫進新面板（ui.body 已歸新面板所有），見 SPEC §12.1
+        console.info('[zhihu-question-reader] load failed after panel closed, silent abort');
+        return false;
+      }
       statusText('加载失败：' + String(e) + '（滚一下重试）');
       console.info('[zhihu-question-reader] load failed', e);
       return false;
@@ -1025,6 +1037,13 @@
         setMaskText('正在加载到第 ' + (want + 1) + ' 条… 已载 ' + state.items.length);
       }
 
+      // 收尾前最後一次比對代際：面板已關閉/換代時，savedIndex 與捲動位置都屬於新面板，
+      // 舊任務不得改寫，也不得把「没有加载到内容」寫進新面板（見 SPEC §12.1）
+      if (isStale(gen)) {
+        console.info('[zhihu-question-reader] jump finalize aborted: panel closed');
+        return false;
+      }
+
       const last = state.items.length - 1;
       console.info('[zhihu-question-reader] jump loop finished', 'loaded=' + state.items.length,
         'cancelled=' + jumpCancelled, 'isEnd=' + state.isEnd);
@@ -1040,8 +1059,11 @@
       updateInfo();
       return true;
     } finally {
-      hideMask();
-      jumping = false;
+      // 只有本代際才能收尾：換代後遮罩與 jumping 鎖已歸新面板所有，舊任務不得蓋掉（見 SPEC §12.1）
+      if (gen === panelGen) {
+        hideMask();
+        jumping = false;
+      }
     }
   }
 

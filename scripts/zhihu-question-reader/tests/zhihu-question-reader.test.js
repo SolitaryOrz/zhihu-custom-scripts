@@ -424,6 +424,114 @@ const ok = (n, c, extra) => { c ? pass++ : fail++; console.log((c ? 'PASS' : 'FA
   ok('重开后有发出新的请求', E12.calls.length >= 3, E12.calls.length);
   void pending18;
 
+  // 19) 關閉時有在途跳轉：舊 jumpTo 的收尾與 finally 不得蓋掉新面板的遮罩與狀態文案（SPEC §12.1 競態回歸）
+  let release19a, release19b;
+  const gate19a = new Promise((r) => { release19a = r; });
+  const gate19b = new Promise((r) => { release19b = r; });
+  let gated19 = 0;
+  const E13 = makeEnv({
+    contentMode: 'official',
+    fetchInterceptor: (base) => async (url) => {
+      const p = base(url);                                    // 先記錄請求，再決定是否掛住
+      if (gated19 === 0) { gated19 = 1; await gate19a; }      // 掛住舊面板的在途請求
+      else if (gated19 === 1) { gated19 = 2; await gate19b; } // 掛住新面板的首屏請求
+      return p;
+    },
+  });
+  const pending19a = E13.api.openPanel();  // 舊面板首屏掛在半途（刻意不 await）
+  await wait(10);
+  ok('舊面板首屏請求已掛住', E13.calls.length === 1, E13.calls.length);
+  E13.api.closePanel();                    // 在途時關閉
+  const pending19b = E13.api.openPanel();  // 重開：新面板首屏同樣掛住（不 await，避免死鎖）
+  await wait(10);
+  ok('重開後新面板首屏請求已掛住', E13.calls.length === 2, E13.calls.length);
+  ok('重開後緩衝仍為空（未被舊任務污染）', E13.api.state.loaded === 0, E13.api.state.loaded);
+  release19a();                            // 放行舊任務，讓它走到收尾與 finally
+  await wait(30);
+  const mask19 = E13.document.getElementById('zqr-mask');
+  ok('舊任務收尾後新面板遮罩仍在（舊 finally 不得 hideMask）',
+    !!mask19 && mask19.style.display !== 'none', mask19 && mask19.style.display);
+  const status19 = E13.document.getElementById('zqr-status');
+  ok('舊任務收尾不得給新面板寫「没有加载到内容」',
+    !!status19 && status19.textContent !== '没有加载到内容，稍后重试', status19 && status19.textContent);
+  // 鎖守衛（SPEC §12.1）：舊 finally 跳過復位後，jumping 仍歸新首屏任務，第二次跳轉應被立即拒絕
+  const lock19 = await E13.api.jumpTo(5);
+  ok('jumping 鎖仍由新首屏持有：jumpTo(5) 立即被拒', lock19 === false, lock19);
+  const status19b = E13.document.getElementById('zqr-status');
+  ok('jumpTo(5) 不得污染新面板狀態文案（仍為「加载中…」）',
+    !!status19b && status19b.textContent === '加载中…', status19b && status19b.textContent);
+  const mask19b = E13.document.getElementById('zqr-mask');
+  ok('jumpTo(5) 不得藏掉新面板遮罩',
+    !!mask19b && mask19b.style.display !== 'none', mask19b && mask19b.style.display);
+  release19b();                            // 放行新面板，確認最終狀態乾淨
+  await pending19b;
+  await wait(20);
+  ok('放行後新面板正常載入 100 條', E13.api.state.loaded === 100, E13.api.state.loaded);
+  ok('新面板 savedIndex 仍為 0', E13.api.state.savedIndex === 0, E13.api.state.savedIndex);
+  void pending19a;
+
+  // 20) 關閉時在途跳轉、重開載滿後才放行：舊收尾不得改寫新面板的 savedIndex / 捲動位置（SPEC §12.1 競態回歸）
+  let release20;
+  const gate20 = new Promise((r) => { release20 = r; });
+  let gated20 = false;
+  const E14 = makeEnv({
+    contentMode: 'official',
+    fetchInterceptor: (base) => async (url) => {
+      const p = base(url);
+      if (!gated20) { gated20 = true; await gate20; }        // 只掛住第一個請求（舊面板的在途跳轉）
+      return p;
+    },
+  });
+  const pending20 = E14.api.jumpTo(151);   // want=150：若收尾失控，savedIndex 會被寫成 min(150, 99)=99
+  await wait(10);
+  ok('在途跳轉請求已掛住', E14.calls.length === 1, E14.calls.length);
+  E14.api.closePanel();                    // 跳轉在途時關閉
+  await E14.api.openPanel();               // 重開：新面板不受攔截，自己載滿
+  await wait(20);
+  ok('重開後新面板已載入 100 條', E14.api.state.loaded === 100, E14.api.state.loaded);
+  release20();                             // 新面板載滿後才放行舊任務
+  await pending20;
+  await wait(20);
+  ok('舊收尾不得改寫 savedIndex（應保持 0）', E14.api.state.savedIndex === 0, E14.api.state.savedIndex);
+  ok('舊收尾不得改寫捲動位置（應保持 0）',
+    E14.document.getElementById('zqr-body').scrollTop === 0, E14.document.getElementById('zqr-body').scrollTop);
+  ok('新面板內容保持 100 條', E14.api.state.loaded === 100, E14.api.state.loaded);
+  void pending20;
+
+  // 21) 舊任務的 include 降級遊走與失敗收尾不得越代：不得改寫 state.variant、不得再發請求、
+  //     不得把「加载失败」寫進新面板（SPEC §12.1 競態回歸）
+  let release21;
+  const gate21 = new Promise((r) => { release21 = r; });
+  let n21 = 0;
+  const E15 = makeEnv({
+    contentMode: 'official',
+    fetchInterceptor: (base) => async (url) => {
+      n21 += 1;
+      const p = base(url);                                       // 先記錄請求
+      if (n21 === 1) { await gate21; return p; }                 // #1 舊面板首請求：掛住，放行後回無正文（觸發降級）
+      if (n21 === 4 || n21 === 5) throw new Error('force fail'); // 舊任務續走的請求一律失敗（僅未修復時會發出）
+      return p;                                                  // #2/#3 新面板 v0→v1 正常載滿
+    },
+  });
+  const pending21 = E15.api.jumpTo(151);   // 舊面板在途跳轉，掛在 variant 0 的請求上
+  await wait(10);
+  ok('舊面板在途跳轉請求已掛住', E15.calls.length === 1, E15.calls.length);
+  E15.api.closePanel();                    // 跳轉在途時關閉
+  await E15.api.openPanel();               // 重開：新面板自己走 v0→v1 載滿
+  await wait(20);
+  ok('重開後新面板已載入 100 條', E15.api.state.loaded === 100, E15.api.state.loaded);
+  ok('重開後 variant = 1（新面板自己的降級結果）', E15.api.state.variant === 1, E15.api.state.variant);
+  release21();                             // 新面板載滿後才放行舊任務
+  await pending21;
+  await wait(20);
+  ok('舊任務不得續走變體（不得再發請求）', E15.calls.length === 3, E15.calls.length);
+  ok('舊任務不得改寫 state.variant（不得遊走到 2）', E15.api.state.variant === 1, E15.api.state.variant);
+  const status21 = E15.document.getElementById('zqr-status');
+  ok('舊任務失敗收尾不得給新面板寫「加载失败」',
+    !status21 || status21.textContent.indexOf('加载失败') < 0, status21 && status21.textContent);
+  ok('新面板內容保持 100 條', E15.api.state.loaded === 100, E15.api.state.loaded);
+  void pending21;
+
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);
 })();
